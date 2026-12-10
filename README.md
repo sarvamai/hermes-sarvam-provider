@@ -1,41 +1,62 @@
-# shift-left-security-template
+# Sarvam AI provider for Hermes Agent
 
-Base template for sarvamai repos with the org-wide **shift-left security** CI
-wired in by default.
+Use [Sarvam AI](https://www.sarvam.ai) models in [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-## Shift-left flow
+Sarvam's Chat Completions API (`https://api.sarvam.ai/v2`) is OpenAI-compatible and serves Sarvam-105B, Sarvam's flagship model for reasoning, coding and agentic work in English and Indian languages, alongside open models hosted in India: DeepSeek V4.1 Flash, GLM 5.3, GLM 5.3 Flash, Gemma 4 and Qwen 3.8 27B. All of them call tools.
 
+## Install
+
+```bash
+hermes plugins install sarvam-provider
 ```
-<your repo> ──> sarvamai/security-redirect ──> sarvamai/security-workflows
-   (CI)            (reusable @v2)                 (central security stage)
+
+## Set up
+
+1. Create an API key at [indus.sarvam.ai/key-management](https://indus.sarvam.ai/key-management).
+2. Set it with `hermes config set SARVAM_API_KEY <your key>`, or enter it when `hermes model` asks.
+3. Pick **Sarvam AI** in `hermes model`, or run `hermes --provider sarvam -m sarvam-105b`.
+
+## Models
+
+| Model | Context | Images | Reasoning levels |
+|---|---|---|---|
+| `sarvam-105b` (default) | 128K | No | `low` · `medium` · `high`, can be turned off |
+| `deepseekv4.1-flash-1017` | 1M | Yes | `low` · `high` · `max`, can be turned off |
+| `glm5.3` | 1M | No | `low` · `high` · `max`, always on |
+| `glm5.3-flash` | 1M | Yes | `low` · `high` · `max`, always on |
+| `gemma4` | 256K | Yes | `low` · `high` · `max`, off by default |
+| `qwen38-27b` | 256K | Yes | on or off |
+
+The picker lists the chat models your key can use from `GET /v2/models`, so new Sarvam models show up without a plugin update. Models Hermes can't run are left out: embedding and decision models, models under Hermes's 64K context minimum (`sarvam-105b-conversations`, a voice-agent model), and Provisioned Throughput models, which need access for your organisation. Any model id can still be typed in. `SARVAM_BASE_URL` overrides the API address.
+
+**Reasoning.** Hermes' `/reasoning` levels are sent as Sarvam's `reasoning_effort`, mapped to a level each model accepts: GLM 5.3 answers 400 to `medium` and `none`, so `medium` becomes `high` and "off" is left out on models that can't turn thinking off. With no level set, each model uses its own default. The levels come from the live model list when it's available.
+
+**Output length.** On V2, a request without `max_tokens` may generate up to the context limit, so the plugin sends each model's default output limit (16K for `sarvam-105b`, 32K for DeepSeek and GLM, 8K for Gemma 4) unless you set your own.
+
+## What it does
+
+The plugin registers one model provider (`sarvam`) and nothing else: no tools, hooks, middleware, commands or background work.
+
+**Data flow:**
+- Chat requests (prompts, conversation history, tool schemas and results, attached images) go to `https://api.sarvam.ai/v2`, or to `SARVAM_BASE_URL` if set, through Hermes's own client.
+- The key is `SARVAM_API_KEY`, which Hermes reads, and usage is billed to your Sarvam account.
+- Requests carry Hermes' attribution headers (`HTTP-Referer`, `X-Title: Hermes Agent`) and Hermes' `User-Agent` (`HermesAgent/<version>`).
+- The plugin's only network call of its own is `GET /v2/models` with your key, through Hermes' redirect-safe opener, cached for ten minutes per key (one minute after a failure).
+- Nothing is stored on disk, and there is no telemetry.
+
+Docs: [docs.sarvam.ai](https://docs.sarvam.ai/api/token-factory/chat-completions)
+
+## Development
+
+Requires Hermes Agent 0.23.0 or newer. From a Hermes Agent checkout:
+
+```bash
+python -m pytest /path/to/hermes-sarvam-provider/tests
+hermes plugins validate /path/to/hermes-sarvam-provider/model-providers/sarvam --install-deps
 ```
 
-Your repo only maintains the thin trigger workflow in
-`.github/workflows/ci.yml`. It calls the org's reusable `security-redirect`
-workflow (pinned to `@v2`), which runs the centrally-maintained security
-stage (Trivy image + filesystem scanning, SARIF upload to the Security tab,
-PR findings as comments). Security logic is upgraded centrally — repos get it
-for free by staying on the pinned version.
+The tests copy the plugin into a throwaway `HERMES_HOME`, so your own Hermes setup is untouched.
 
-## What's included
+## License
 
-| File | Purpose |
-|------|---------|
-| `.github/workflows/ci.yml` | Trigger-only CI: runs `shift-left-security`, then `build-and-test`. |
-| `Dockerfile` | Placeholder image that the Trivy scan targets. Replace with your service's real image. |
-
-## Using it
-
-1. Create a new repo from this template (**Use this template**), or copy the
-   two files above into an existing repo.
-2. Point `dockerfile_path` in `ci.yml` at your Dockerfile if it isn't at the
-   repo root (e.g. `tools/Dockerfile`).
-3. Fill in the real `Build` / `Test` steps in the `build-and-test` job.
-
-## Defaults & knobs
-
-- `trivy_fs_enabled: true` — dependency/filesystem scanning is **on** by
-  default. Flip to `false` only with a documented reason.
-- Permissions follow least privilege: top-level is `contents: read`; the
-  security job adds `security-events: write`, `actions: read`, and
-  `pull-requests: write` (needed to post scan findings on PRs).
+MIT

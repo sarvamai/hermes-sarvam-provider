@@ -1,0 +1,11 @@
+name: sarvam-provider
+kind: model-provider
+version: 1.0.0
+description: Sarvam AI, Sarvam-105B and open models through Sarvam's OpenAI-compatible API
+author: Sarvam AI
+requires_hermes: ">=0.23.0"
+requires_env:
+  - name: SARVAM_API_KEY
+    description: Sarvam AI API key
+    url: https://indus.sarvam.ai/key-management
+    secret: true
