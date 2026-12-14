@@ -1,6 +1,7 @@
-# Runs the plugin's unit tests inside a Hermes Agent checkout, on the oldest supported
-# release (the plugin.yaml floor) and the latest one. No secrets and no network calls
-# to Sarvam: the tests use a fake model list.
+# Runs the plugin's unit tests inside a Hermes Agent checkout: on pushes and PRs against
+# the oldest supported release (the plugin.yaml floor) and the latest one, and nightly
+# against Hermes main to catch changes there early. No secrets and no network calls to
+# Sarvam: the tests use a fake model list.
 name: CI
 
 on:
@@ -8,6 +9,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        hermes: [v0.23.0, v1.0.3]
+        hermes: ${{ fromJSON(github.event_name == 'schedule' && '["main"]' || '["v0.23.0", "v1.0.3"]') }}
     steps:
       - name: Check out the plugin
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

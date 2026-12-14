@@ -23,6 +23,10 @@ _FAILURE_TTL_SECONDS = 60.0
 # Hermes refuses models with a smaller context window (agent.model_metadata.MINIMUM_CONTEXT_LENGTH):
 # its system prompt and tool schemas alone need most of a 32K window.
 _MIN_CONTEXT = 64_000
+# Output limit for a model with no listed default (qwen38-27b lists none): a quarter of its
+# window, at most 32K, the largest default Sarvam lists. Without one, a V2 request may generate
+# up to the context limit.
+_MAX_TOKENS_CAP = 32_768
 
 
 @dataclass(frozen=True)
@@ -65,8 +69,10 @@ _FEATURED = (
 # fetch). Keyed per account so two Hermes profiles never share a listing; the key itself is
 # never stored.
 _catalog_cache: dict[tuple[str, str], tuple[float, list[dict] | None]] = {}
-# Model id -> spec learned from the most recent successful catalog fetch.
-_live_models: dict[str, _Model] = {}
+# Models URL -> (model id -> spec) from that URL's most recent successful catalog fetch, so a
+# SARVAM_BASE_URL proxy's listing never shapes requests to another address. Hermes passes the
+# base URL to the request hook but no key, and the catalog is the same for every key.
+_live_models: dict[str, dict[str, _Model]] = {}
 
 
 def _models_url(base_url: str | None) -> str:
@@ -107,26 +113,36 @@ def _spec_from_item(item: dict) -> _Model | None:
     max_tokens = defaults.get("max_tokens") if isinstance(defaults, dict) else None
     return _Model(
         context_window=context if isinstance(context, int) and context > 0 else (base.context_window if base else 0),
-        vision=bool(item.get("supports_image_input", base.vision if base else False)),
+        vision=vision if isinstance(vision := item.get("supports_image_input"), bool) else bool(base and base.vision),
         efforts=efforts,
         can_disable=can_disable,
         max_tokens=max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else (base.max_tokens if base else None),
     )
 
 
-def _spec(model: str | None) -> _Model | None:
+def _spec(model: str | None, base_url: str | None = None) -> _Model | None:
+    """What the catalog at ``base_url`` (default: Sarvam's own) says about ``model``, else the
+    static table."""
     model_id = (model or "").strip()
-    return _live_models.get(model_id) or _MODELS.get(model_id)
+    return _live_models.get(_models_url(base_url), {}).get(model_id) or _MODELS.get(model_id)
 
 
-def wire_reasoning_effort(model: str | None, reasoning_config: dict | None) -> str | None:
+def _max_tokens(spec: _Model) -> int | None:
+    if spec.max_tokens:
+        return spec.max_tokens
+    return min(spec.context_window // 4, _MAX_TOKENS_CAP) if spec.context_window > 0 else None
+
+
+def wire_reasoning_effort(
+    model: str | None, reasoning_config: dict | None, base_url: str | None = None,
+) -> str | None:
     """The ``reasoning_effort`` to send for ``model``, or None to leave the field out.
 
     Sarvam's models take different levels: GLM 5.3 answers 400 to ``medium`` and ``none``, while
     ``sarvam-105b-conversations`` and ``qwen38-27b`` have no levels. An unset effort is left out so
     each model keeps its own default; a level the model lacks becomes the nearest one it has.
     """
-    spec = _spec(model)
+    spec = _spec(model, base_url)
     if spec is None or not isinstance(reasoning_config, dict):
         return None
     effort = str(reasoning_config.get("effort") or "").strip().lower()
@@ -170,10 +186,11 @@ class SarvamProfile(ProviderProfile):
         except (OSError, ValueError) as exc:
             logger.debug("sarvam catalog: %s", exc)
         _catalog_cache[cache_key] = (time.monotonic(), items)
-        for item in items or ():
-            spec = _spec_from_item(item)
-            if spec is not None:
-                _live_models[item["id"]] = spec
+        if items is not None:
+            # Replaced whole, so a model the listing drops stops shaping requests.
+            _live_models[url] = {
+                item["id"]: spec for item in items if (spec := _spec_from_item(item)) is not None
+            }
         return items
 
     def fetch_models(
@@ -188,6 +205,7 @@ class SarvamProfile(ProviderProfile):
 
     def invalidate_catalog_cache(self) -> None:
         _catalog_cache.clear()
+        _live_models.clear()
 
     def live_context_length(self, model: str, *, api_key: str = "", base_url: str = "") -> int | None:
         """The window listed for exactly ``model``."""
@@ -197,10 +215,11 @@ class SarvamProfile(ProviderProfile):
         return None
 
     def get_max_tokens(self, model: str | None) -> int | None:
-        """Each model's documented output default. On V2, a request without ``max_tokens`` may
-        generate up to the context limit, so Hermes sends one unless the user set their own."""
+        """Each model's listed output default, or a quarter of its window (at most 32K) when it
+        lists none. On V2, a request without ``max_tokens`` may generate up to the context limit,
+        so Hermes sends one unless the user set their own. Reasoning tokens count toward it."""
         spec = _spec(model)
-        return spec.max_tokens if spec else self.default_max_tokens
+        return _max_tokens(spec) if spec else self.default_max_tokens
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
         spec = _spec(model)
@@ -212,7 +231,7 @@ class SarvamProfile(ProviderProfile):
         self, *, reasoning_config: dict | None = None, model: str | None = None, **context: Any,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Top-level ``reasoning_effort``, only with a level the model accepts."""
-        effort = wire_reasoning_effort(model, reasoning_config)
+        effort = wire_reasoning_effort(model, reasoning_config, context.get("base_url"))
         return {}, ({"reasoning_effort": effort} if effort else {})
 
 

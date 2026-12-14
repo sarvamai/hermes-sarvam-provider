@@ -286,6 +286,56 @@ class TestReasoning:
         assert _profile().build_api_kwargs_extras(
             reasoning_config={"enabled": True, "effort": "low"}, model="gemma4") == ({}, {"reasoning_effort": "low"})
 
+    def test_null_image_flag_keeps_the_static_value(self, server):
+        server.catalog = {"data": [
+            {"id": "glm5.3-flash", "type": "chat", "access": "standard", "supports_tools": True,
+             "supports_image_input": None},
+        ]}
+        _profile().fetch_models(api_key="k")
+        assert _plugin()._spec("glm5.3-flash").vision is True
+
+    def test_one_base_urls_catalog_does_not_shape_another(self, server):
+        # A proxy at SARVAM_BASE_URL lists glm5.3 with medium; Sarvam's own address doesn't.
+        server.catalog = {"data": [
+            {"id": "glm5.3", "type": "chat", "access": "standard", "supports_tools": True,
+             "reasoning": {"can_disable": True, "efforts": ["low", "medium", "high"]}},
+        ]}
+        proxy = "https://proxy.example.com/v2"
+        p = _profile()
+        p.fetch_models(api_key="k", base_url=proxy)
+        medium = {"enabled": True, "effort": "medium"}
+        assert p.build_api_kwargs_extras(reasoning_config=medium, model="glm5.3", base_url=proxy) == (
+            {}, {"reasoning_effort": "medium"})
+        assert p.build_api_kwargs_extras(
+            reasoning_config=medium, model="glm5.3", base_url="https://api.sarvam.ai/v2") == (
+            {}, {"reasoning_effort": "high"})
+        assert p.build_api_kwargs_extras(reasoning_config=medium, model="glm5.3") == (
+            {}, {"reasoning_effort": "high"})
+
+    def test_refresh_forgets_learned_models(self, server):
+        server.catalog = {"data": [
+            {"id": "sarvam-next", "type": "chat", "access": "standard", "supports_tools": True,
+             "reasoning": {"can_disable": False, "efforts": ["low", "high"]}},
+        ]}
+        p = _profile()
+        p.fetch_models(api_key="k")
+        assert p.supported_reasoning_efforts("sarvam-next") == ("low", "high")
+        p.invalidate_catalog_cache()
+        assert p.supported_reasoning_efforts("sarvam-next") is None
+
+    def test_a_model_dropped_from_the_listing_is_forgotten(self, server):
+        server.catalog = {"data": [
+            {"id": "sarvam-next", "type": "chat", "access": "standard", "supports_tools": True,
+             "default_parameters": {"max_tokens": 4096}},
+        ]}
+        p = _profile()
+        p.fetch_models(api_key="k")
+        assert p.get_max_tokens("sarvam-next") == 4096
+        server.catalog = {"data": []}
+        p.invalidate_catalog_cache()
+        p.fetch_models(api_key="k")
+        assert p.get_max_tokens("sarvam-next") is None
+
     def test_supported_reasoning_efforts(self):
         p = _profile()
         assert p.supported_reasoning_efforts("sarvam-105b") == ("none", "low", "medium", "high")
@@ -298,10 +348,23 @@ class TestMaxTokens:
     @pytest.mark.parametrize(
         ("model", "expected"),
         [("sarvam-105b", 16_384), ("sarvam-105b-conversations", 2_048), ("glm5.3", 32_768),
-         ("gemma4", 8_192), ("qwen38-27b", None), ("unknown", None)],
+         ("gemma4", 8_192), ("unknown", None),
+         # qwen38-27b lists no default: a quarter of its 256K window, capped at 32K.
+         ("qwen38-27b", 32_768)],
     )
     def test_per_model_default(self, model, expected):
         assert _profile().get_max_tokens(model) == expected
+
+    def test_live_model_without_a_default_gets_a_quarter_of_its_window(self, server):
+        server.catalog = {"data": [
+            {"id": "sarvam-next", "type": "chat", "access": "standard", "supports_tools": True,
+             "context_length": 64_000, "default_parameters": {}},
+            {"id": "sarvam-tiny", "type": "chat", "access": "standard", "supports_tools": True},
+        ]}
+        _profile().fetch_models(api_key="k")
+        assert _profile().get_max_tokens("sarvam-next") == 16_000
+        # No window known either: nothing to base a cap on.
+        assert _profile().get_max_tokens("sarvam-tiny") is None
 
 
 class TestTransport:

@@ -7,8 +7,10 @@ Sarvam's Chat Completions API (`https://api.sarvam.ai/v2`) is OpenAI-compatible 
 ## Install
 
 ```bash
-hermes plugins install sarvam-provider
+hermes plugins install "https://github.com/sarvamai/hermes-sarvam-provider.git#model-providers/sarvam"
 ```
+
+Until this plugin is listed in the Hermes plugin catalog, install it by its Git URL as above. The catalog name `sarvam-provider` currently points to an unofficial plugin that isn't affiliated with Sarvam AI.
 
 ## Set up
 
@@ -31,7 +33,7 @@ The picker lists the chat models your key can use from `GET /v2/models`, so new 
 
 **Reasoning.** Hermes' `/reasoning` levels are sent as Sarvam's `reasoning_effort`, mapped to a level each model accepts: GLM 5.3 answers 400 to `medium` and `none`, so `medium` becomes `high` and "off" is left out on models that can't turn thinking off. With no level set, each model uses its own default. The levels come from the live model list when it's available.
 
-**Output length.** On V2, a request without `max_tokens` may generate up to the context limit, so the plugin sends each model's default output limit (16K for `sarvam-105b`, 32K for DeepSeek and GLM, 8K for Gemma 4) unless you set your own.
+**Output length.** On V2, a request without `max_tokens` may generate up to the context limit, so the plugin sends each model's default output limit from Sarvam's model list (16K for `sarvam-105b`, 32K for DeepSeek and GLM, 8K for Gemma 4). A model that lists no default, such as `qwen38-27b`, gets a quarter of its context window, at most 32K. Reasoning tokens count toward this limit, so with a high reasoning level a very long answer or tool call can stop early with `finish_reason: length`; lower the reasoning level if that happens.
 
 ## What it does
 
