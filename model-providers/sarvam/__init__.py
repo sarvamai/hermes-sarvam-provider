@@ -15,7 +15,7 @@ from providers.base import LazyHeaders, ProviderProfile
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.0.1"
 _BASE_URL = "https://api.sarvam.ai/v2"
 _CATALOG_TTL_SECONDS = 600.0
 # A failed fetch is not retried for this long, so an outage costs one timeout a minute, not one a turn.
@@ -49,6 +49,7 @@ _MODELS: dict[str, _Model] = {
     "sarvam-105b-conversations": _Model(32_000, False, (), False, 2_048),
     "deepseekv4.1-flash-1017": _Model(1_048_576, True, ("low", "high", "max"), True, 32_768),
     "deepseekv4.1-flash-1017-interactive": _Model(1_048_576, True, ("low", "high", "max"), True, 32_768),
+    "deepseekv4.1-flash-1214": _Model(1_048_576, True, ("low", "high", "max"), True, 32_768),
     "glm5.3": _Model(1_048_576, False, ("low", "high", "max"), False, 32_768),
     "glm5.3-flash": _Model(1_048_576, True, ("low", "high", "max"), False, 32_768),
     "gemma4": _Model(262_144, True, ("low", "high", "max"), True, 8_192),
@@ -59,6 +60,7 @@ _MODELS: dict[str, _Model] = {
 _FEATURED = (
     "sarvam-105b",
     "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1214",
     "glm5.3",
     "glm5.3-flash",
     "gemma4",
@@ -133,23 +135,36 @@ def _max_tokens(spec: _Model) -> int | None:
     return min(spec.context_window // 4, _MAX_TOKENS_CAP) if spec.context_window > 0 else None
 
 
+def _default_effort(model: str | None, spec: _Model) -> str | None:
+    """The level to send when the user leaves effort unset or asks for off on a model that
+    cannot disable reasoning. GLM 5.3 defaults to ``max`` on the server, which runs out of a
+    32K cap on long tasks; ``high`` is the agent default. Other models keep their own default."""
+    if model and model.startswith("glm") and "high" in spec.efforts:
+        return "high"
+    return None
+
+
 def wire_reasoning_effort(
     model: str | None, reasoning_config: dict | None, base_url: str | None = None,
 ) -> str | None:
     """The ``reasoning_effort`` to send for ``model``, or None to leave the field out.
 
     Sarvam's models take different levels: GLM 5.3 answers 400 to ``medium`` and ``none``, while
-    ``sarvam-105b-conversations`` and ``qwen38-27b`` have no levels. An unset effort is left out so
-    each model keeps its own default; a level the model lacks becomes the nearest one it has.
+    ``sarvam-105b-conversations`` and ``qwen38-27b`` have no levels. An unset effort keeps each
+    model's own default, except on a model that cannot disable reasoning (GLM), where it sends
+    ``high`` so the server's ``max`` default does not run out of the output cap. A level the
+    model lacks becomes the nearest one it has.
     """
     spec = _spec(model, base_url)
-    if spec is None or not isinstance(reasoning_config, dict):
+    if spec is None:
         return None
+    if not isinstance(reasoning_config, dict):
+        return _default_effort(model, spec)
     effort = str(reasoning_config.get("effort") or "").strip().lower()
     if reasoning_config.get("enabled") is False or effort == "none":
-        return "none" if spec.can_disable else None
+        return "none" if spec.can_disable else _default_effort(model, spec)
     if not effort or not spec.efforts:
-        return None
+        return _default_effort(model, spec) if not effort else None
     # ``medium`` sits between ``low`` and ``high`` on a three-level knob whose middle is ``high``
     # (the server default for those models); ``xhigh`` and above ask for the top level.
     overrides = {"medium": "high"} if "medium" not in spec.efforts and "high" in spec.efforts else {}
@@ -230,9 +245,14 @@ class SarvamProfile(ProviderProfile):
     def build_api_kwargs_extras(
         self, *, reasoning_config: dict | None = None, model: str | None = None, **context: Any,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Top-level ``reasoning_effort``, only with a level the model accepts."""
+        """Top-level ``reasoning_effort``, only with a level the model accepts, and the Gemma 4
+        session-affinity header so turns that share a conversation reuse cached prompt context."""
         effort = wire_reasoning_effort(model, reasoning_config, context.get("base_url"))
-        return {}, ({"reasoning_effort": effort} if effort else {})
+        extras: dict[str, Any] = {"reasoning_effort": effort} if effort else {}
+        session_id = context.get("session_id")
+        if model == "gemma4" and session_id:
+            extras["extra_headers"] = {"x-session-affinity": str(session_id)}
+        return {}, extras
 
 
 sarvam = SarvamProfile(
@@ -246,11 +266,12 @@ sarvam = SarvamProfile(
     auth_type="api_key",
     # A custom endpoint at api.sarvam.ai uses this profile too.
     hostnames=("api.sarvam.ai",),
-    # Hermes' attribution set, as its bundled Fireworks profile sends it.
+    # Hermes' attribution set, as its bundled Fireworks profile sends it, plus the plugin's own
+    # product token so Sarvam traffic is distinguishable from other Hermes providers.
     default_headers=LazyHeaders({
         "HTTP-Referer": "https://hermes-agent.nousresearch.com",
         "X-Title": "Hermes Agent",
-        "User-Agent": lambda: hermes_user_agent("HermesAgent"),
+        "User-Agent": lambda: f"sarvam-provider/{PLUGIN_VERSION} {hermes_user_agent('HermesAgent')}",
     }),
     default_aux_model="sarvam-105b",
     fallback_models=_FEATURED,
