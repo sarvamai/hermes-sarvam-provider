@@ -36,6 +36,10 @@ _CATALOG = {
          "supports_image_input": True, "context_length": 1048576,
          "reasoning": {"can_disable": True, "efforts": ["low", "high", "max"]},
          "default_parameters": {"max_tokens": 32768}},
+        {"id": "deepseekv4.1-flash-1214", "type": "chat", "access": "standard", "supports_tools": True,
+         "supports_image_input": True, "context_length": 1048576,
+         "reasoning": {"can_disable": True, "efforts": ["low", "high", "max"]},
+         "default_parameters": {"max_tokens": 32768}},
         {"id": "clef", "type": "decision", "access": "standard", "supports_tools": False},
         {"id": "embeddinggemma-2", "type": "embedding", "access": "standard", "supports_tools": False},
         {"id": "qwen38-27b", "type": "chat", "access": "standard", "supports_tools": True,
@@ -154,7 +158,8 @@ class TestCatalog:
     def test_picker_lists_serverless_chat_models_featured_first(self, server):
         models = _profile().fetch_models(api_key="k")
         assert models == [
-            "sarvam-105b", "deepseekv4.1-flash-1017", "glm5.3", "glm5.3-flash", "gemma4", "qwen38-27b",
+            "sarvam-105b", "deepseekv4.1-flash-1017", "deepseekv4.1-flash-1214",
+            "glm5.3", "glm5.3-flash", "gemma4", "qwen38-27b",
         ]
         (req,) = server.requests
         assert req.full_url == "https://api.sarvam.ai/v2/models"
@@ -225,13 +230,18 @@ class TestReasoning:
             ("sarvam-105b", {"enabled": True, "effort": "minimal"}, "low"),
             ("sarvam-105b", {"enabled": False}, "none"),
             ("sarvam-105b", {"enabled": True, "effort": "none"}, "none"),
-            # GLM 5.3 answers 400 to medium and none: medium -> high, off is left out.
+            # GLM 5.3 answers 400 to medium and none: medium -> high, off -> low (the closest
+            # level), unset -> high so glm5.3's max server default does not run out of the 32K cap.
             ("glm5.3", {"enabled": True, "effort": "medium"}, "high"),
             ("glm5.3", {"enabled": True, "effort": "low"}, "low"),
             ("glm5.3", {"enabled": True, "effort": "xhigh"}, "max"),
             ("glm5.3", {"enabled": True, "effort": "ultra"}, "max"),
-            ("glm5.3", {"enabled": False}, None),
-            ("glm5.3-flash", {"enabled": True, "effort": "none"}, None),
+            ("glm5.3", {"enabled": False}, "low"),
+            ("glm5.3", {"enabled": True, "effort": "none"}, "low"),
+            ("glm5.3", None, "high"),
+            ("glm5.3", {}, "high"),
+            ("glm5.3", {"enabled": True}, "high"),
+            ("glm5.3-flash", {"enabled": True, "effort": "none"}, "low"),
             # DeepSeek V4.1 Flash: low/high/max, can be turned off.
             ("deepseekv4.1-flash-1017", {"enabled": True, "effort": "medium"}, "high"),
             ("deepseekv4.1-flash-1017", {"enabled": False}, "none"),
@@ -254,6 +264,25 @@ class TestReasoning:
         assert extra_body == {}
         assert top_level == ({"reasoning_effort": expected} if expected else {})
 
+    @pytest.mark.parametrize("session_id", ["conv-1", "चैट-42"])
+    def test_gemma4_sends_hashed_session_affinity_header(self, session_id):
+        def affinity(sid):
+            _, top_level = _profile().build_api_kwargs_extras(
+                reasoning_config=None, model="gemma4", session_id=sid
+            )
+            return top_level["extra_headers"]["x-session-affinity"]
+
+        assert re.fullmatch(r"[0-9a-f]{64}", affinity(session_id))
+        assert affinity(session_id) == affinity(session_id)
+        assert affinity(session_id) != affinity("another-conversation")
+
+    def test_other_models_do_not_send_session_affinity(self):
+        _, top_level = _profile().build_api_kwargs_extras(
+            reasoning_config=None, model="glm5.3", session_id="conv-1"
+        )
+
+        assert "extra_headers" not in top_level
+
     def test_live_catalog_teaches_new_models(self, server):
         server.catalog = {"data": [
             {"id": "sarvam-next", "type": "chat", "access": "standard", "supports_tools": True,
@@ -264,7 +293,8 @@ class TestReasoning:
         p.fetch_models(api_key="k")
         assert p.build_api_kwargs_extras(reasoning_config={"enabled": True, "effort": "high"}, model="sarvam-next") == (
             {}, {"reasoning_effort": "high"})
-        assert p.build_api_kwargs_extras(reasoning_config={"enabled": False}, model="sarvam-next") == ({}, {})
+        assert p.build_api_kwargs_extras(reasoning_config={"enabled": False}, model="sarvam-next") == (
+            {}, {"reasoning_effort": "low"})
         assert p.get_max_tokens("sarvam-next") == 4096
 
     def test_live_catalog_overrides_static_levels(self, server):
@@ -392,7 +422,7 @@ class TestTransport:
 
     def test_disabled_reasoning_on_a_model_that_cannot_turn_it_off(self):
         kwargs = self._kwargs("glm5.3-flash", {"enabled": False})
-        assert "reasoning_effort" not in kwargs
+        assert kwargs["reasoning_effort"] == "low"
         assert "reasoning" not in (kwargs.get("extra_body") or {})
 
     def test_user_max_tokens_wins(self):
