@@ -136,9 +136,9 @@ def _max_tokens(spec: _Model) -> int | None:
 
 
 def _default_effort(model: str | None, spec: _Model) -> str | None:
-    """The level to send when the user leaves effort unset or asks for off on a model that
-    cannot disable reasoning. GLM 5.3 defaults to ``max`` on the server, which runs out of a
-    32K cap on long tasks; ``high`` is the agent default. Other models keep their own default."""
+    """The level to send when the user leaves effort unset. ``glm5.3`` defaults to
+    ``max`` on the server, which runs out of a 32K cap on long tasks; ``high`` is the agent
+    default for GLM. Other models keep their own default."""
     if model and model.startswith("glm") and "high" in spec.efforts:
         return "high"
     return None
@@ -151,9 +151,9 @@ def wire_reasoning_effort(
 
     Sarvam's models take different levels: GLM 5.3 answers 400 to ``medium`` and ``none``, while
     ``sarvam-105b-conversations`` and ``qwen38-27b`` have no levels. An unset effort keeps each
-    model's own default, except on a model that cannot disable reasoning (GLM), where it sends
-    ``high`` so the server's ``max`` default does not run out of the output cap. A level the
-    model lacks becomes the nearest one it has.
+    model's own default, except on GLM, where it sends ``high`` so ``glm5.3``'s ``max`` server
+    default does not run out of the output cap. Off on a model that cannot disable reasoning sends its
+    lowest level. A level the model lacks becomes the nearest one it has.
     """
     spec = _spec(model, base_url)
     if spec is None:
@@ -162,7 +162,7 @@ def wire_reasoning_effort(
         return _default_effort(model, spec)
     effort = str(reasoning_config.get("effort") or "").strip().lower()
     if reasoning_config.get("enabled") is False or effort == "none":
-        return "none" if spec.can_disable else _default_effort(model, spec)
+        return "none" if spec.can_disable else next(iter(spec.efforts), None)
     if not effort or not spec.efforts:
         return _default_effort(model, spec) if not effort else None
     # ``medium`` sits between ``low`` and ``high`` on a three-level knob whose middle is ``high``
@@ -251,7 +251,9 @@ class SarvamProfile(ProviderProfile):
         extras: dict[str, Any] = {"reasoning_effort": effort} if effort else {}
         session_id = context.get("session_id")
         if model == "gemma4" and session_id:
-            extras["extra_headers"] = {"x-session-affinity": str(session_id)}
+            # Hashed because Hermes accepts non-ASCII session IDs, which a header cannot carry.
+            digest = hashlib.sha256(str(session_id).encode()).hexdigest()
+            extras["extra_headers"] = {"x-session-affinity": digest}
         return {}, extras
 
 
@@ -266,12 +268,11 @@ sarvam = SarvamProfile(
     auth_type="api_key",
     # A custom endpoint at api.sarvam.ai uses this profile too.
     hostnames=("api.sarvam.ai",),
-    # Hermes' attribution set, as its bundled Fireworks profile sends it, plus the plugin's own
-    # product token so Sarvam traffic is distinguishable from other Hermes providers.
+    # Hermes' attribution set, as its bundled Fireworks profile sends it.
     default_headers=LazyHeaders({
         "HTTP-Referer": "https://hermes-agent.nousresearch.com",
         "X-Title": "Hermes Agent",
-        "User-Agent": lambda: f"sarvam-provider/{PLUGIN_VERSION} {hermes_user_agent('HermesAgent')}",
+        "User-Agent": lambda: hermes_user_agent("HermesAgent"),
     }),
     default_aux_model="sarvam-105b",
     fallback_models=_FEATURED,
